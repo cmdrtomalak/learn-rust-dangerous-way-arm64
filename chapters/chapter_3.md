@@ -79,6 +79,8 @@ Our benchmark results confirm this, showing that they run in identical time (wit
 
 The compiler noticed that we initialized the array and then immediately overwrote every element. The zeros were **dead stores**, and the compiler applied **dead store elimination** to remove them. This isn't unique to `rustc` — back-porting this change to C shows that GCC and Clang do the same thing.
 
+For small and predictably-sized structures — the sort of thing you'd allocate on the stack — it's almost never a performance win to use uninitialized memory. Dead store elimination is the sort of thing modern compilers do while wearing a blindfold and riding a unicycle.
+
 > [!NOTE]
 > **x86 vs. ARM64: Instruction-Level Store Elisions**
 >
@@ -135,12 +137,14 @@ Since the function is missing the `unsafe` modifier and contains no `unsafe` blo
 
 This means less debugging for us and fewer possible security exploits for our users.
 
-Optimizations usually add complexity. The complexity is often worthwhile. But if the "optimization" doesn't improve performance, then we've added complexity for no reason. In the case of optimizations that do subtle things with memory, there's also a real risk that the added complexity introduces crashing bugs and security flaws.
+Optimizations usually add complexity. The complexity is often worthwhile. But if the "optimization" doesn't improve performance, then we've added complexity for no good reason. In the case of optimizations that do subtle things with memory, there's also a real risk that the added complexity introduces crashing bugs and security flaws.
 
-Unless you're writing assembly language, your program is not a list of literal instructions. It will be analyzed, massaged, and optimized by the compiler first. This is why it's critical to check that your optimizations have done what you expect.
+Unless you're writing assembly language, your program is **not** a list of literal instructions that a computer will obey. It will be analyzed, massaged, optimized, and scheduled by an intermediary — in the case of Rust and C, that's the compiler. This is why, if you have demanding performance requirements, it's critical to **check that your optimizations have done what you expect**, by looking — directly or indirectly — at the compiler's output.
+
+In this case, a reasonable-looking optimization in the C program turns out to have been unnecessary in both C and Rust. Because this optimization required `unsafe` features, and safe code makes us think and type less, Rust gave us an incentive to double- and triple-check. Without this incentive, we might not have tried.
 
 > [!IMPORTANT]
-> Several times, I've applied "optimizations" in Rust programs that used `unsafe` operations in clever ways, only to find that the equivalent, "naïve" safe code is just as fast or even faster. While I may be clever, the compiler is also clever, and the performance of my program is the result of a dialog between the two of us.
+> Several times, I've applied "optimizations" in Rust programs that used `unsafe` operations in clever ways, only to find that the equivalent, "naïve" safe code is just as fast or even faster. While I may be clever, **the compiler is also clever**, and the performance of a program is the result of a *dialogue* between the two of us. Don't skip the dialogue — measure first.
 
 ## Where Next?
 

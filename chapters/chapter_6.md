@@ -132,7 +132,18 @@ I got tired of writing `x * x`, so:
 fn sqr(x: f64) -> f64 { x * x }
 ```
 
-In C, you'd use a macro for this, but writing a safe macro where `x` isn't evaluated twice is tricky. A Rust function is simpler, correct, and gets inlined by the compiler (zero overhead).
+In C, you might be tempted to use a macro for this:
+```c
+#define sqr(x) ((x) * (x))
+```
+But writing a safe C macro where `x` isn't evaluated twice is surprisingly tricky — if `x` has side effects, the macro silently evaluates it twice. A Rust function is simpler, correct, and gets aggressively inlined by the compiler at `opt-level=3` (zero overhead). You'll basically never see a macro used for something like this in Rust code. If you're worried about inlining, you can annotate it:
+
+```rust
+#[inline(always)]
+fn sqr(x: f64) -> f64 { x * x }
+```
+
+But in practice, `rustc` handles this automatically.
 
 ### `offset_momentum`
 
@@ -148,9 +159,20 @@ fn offset_momentum(bodies: &mut [Body; BODIES_COUNT]) {
 }
 ```
 
-This uses `split_first_mut()` to split the array into the sun (first element) and all planets (remaining elements) as two non-overlapping mutable references. This avoids the aliasing issue where the C loop reads and writes `bodies[0]` simultaneously — Rust's borrow checker prevents this.
+This is a slightly different algorithm from the C version — the C loop subtracted each body's velocity from the sun's, including the sun's own velocity, as a complex way of initializing it to zero. The Rust version explicitly zeros first, then iterates only the planets.
 
-Using iterators avoids bounds checks by construction: the iterator knows its own bounds.
+The C version is hard to translate directly with iterators because in each iteration:
+- `bodies[0]` (the sun) gets **written**.
+- `bodies[i]` (which can be the sun or a planet) gets **read**.
+
+On iteration 0, `bodies[0]` and `bodies[i]` are the **same location** — the names alias. Rust has strict rules against simultaneous mutable and shared references to the same data, to prevent data races and [iterator invalidation](https://wiki.c2.com/?IteratorInvalidationProblem) bugs. The borrow checker would reject a naive translation.
+
+The fix is `split_first_mut()`, which splits the array into two **non-overlapping** sections: the sun on one side, the planets on the other. Now we can mutate the sun freely while iterating over the planets, because the two references are provably non-aliasing.
+
+> [!NOTE]
+> `split_first_mut()` is itself implemented using `unsafe` code under the hood — it's a safe API wrapping an unsafe operation, exactly like the `Interactions` union accessor we built in Chapter 4. This is a recurring pattern in Rust: `unsafe` is used to implement safe abstractions, not eliminated entirely.
+
+Using iterators also avoids bounds checks by construction: the iterator knows its own bounds, so no runtime checking is needed.
 
 ### `output_energy`
 
@@ -210,6 +232,11 @@ fn advance(bodies: &mut [Body; BODIES_COUNT]) {
         }
         magnitudes
     };
+```
+
+Notice the **"freeze" pattern** for `magnitudes`: we declare a `mut` binding inside the block, fill it in, then the block expression evaluates to the array, which gets assigned to an *immutable* `let magnitudes`. After this, `magnitudes` can't be accidentally mutated later in the function.
+
+I tried to apply this same pattern to `position_deltas`, but doing so caused the compiler to generate a `memcpy` to move the array out of the block — a compiler bug or missed optimization. This is a great example of why benchmarking matters: two structurally identical patterns can have different performance characteristics due to compiler internals. `position_deltas` stays `mut` as a pragmatic workaround.
 
     // Phase 3: Apply gravitational forces to velocities
     {
@@ -333,9 +360,15 @@ Why? Several reasons:
 
 Auto-vectorization is **magic**. When magic doesn't work, it's hard to tell why.
 
-For instance, on ARM64 with SVE (Scalable Vector Extension, available on Neoverse V1/V2 and Graviton 3), you might expect massive speedups from wider vectors. But the auto-vectorizer might not trigger SVE for this particular loop structure, and diagnosing why requires reading assembly listings and understanding LLVM's vectorization heuristics.
+Here's a concrete example of how it can fail. In the original x86 tutorial, targeting AVX (256-bit vectors, processing four doubles at once instead of two) seemed like it should double performance. Instead:
 
-Auto-vectorization may also require you to be careful about how you write loops. The LLVM docs on [auto-vectorization](https://llvm.org/docs/Vectorizers.html) show patterns to use and avoid.
+> "When targeting AVX, rustc 1.39.0 fails to vectorize the `sqrt` in the magnitude computation loop. `sqrt` is the most expensive instruction we have, and instead of getting twice as cheap, it got twice as expensive. I was able to detect this with a benchmark, but to diagnose it I had to read the assembly listing — and that got me no closer to explaining why it fails."
+
+On ARM64, we can tell a similar story with SVE (Scalable Vector Extension, available on Neoverse V1/V2, Graviton 3, and some Apple Silicon). SVE promises variable-length vectors that could process 8+ doubles per cycle. But `rustc`'s SVE auto-vectorization is less mature than its NEON auto-vectorization, and for this particular loop structure you may find that enabling SVE (`-C target-feature=+sve`) doesn't improve performance — or even regresses it — depending on the compiler version and microarchitecture.
+
+The lesson in both cases: **benchmark on the target hardware, with the actual compiler version you're using**. Auto-vectorization hiccups are real, and they can show up without warning when you upgrade the compiler or change the target CPU.
+
+Auto-vectorization may also require care in how you write loops. The LLVM docs on [auto-vectorization](https://llvm.org/docs/Vectorizers.html) show patterns to use and avoid.
 
 ## Conclusion
 

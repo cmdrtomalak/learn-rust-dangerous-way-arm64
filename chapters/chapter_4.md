@@ -145,15 +145,36 @@ Clean, readable, and the only `unsafe` code is inside the `Interactions` impleme
 
 Full source code: [`src/nbody-4.rs`](../src/nbody-4.rs)
 
-The compiler compiles the union accessors into direct memory operations, producing identical binary footprints and execution times:
+The compiler compiles the union accessors into direct memory operations. We can verify the zero-cost claim two ways. First, binary size:
+
+```bash
+$ size nbody-3 nbody-4
+   text    data     bss     dec     hex filename
+ 265640   10332    7432  283404   4530c nbody-3
+ 265640   10332    7432  283404   4530c nbody-4
+```
+
+Identical sizes. When binaries are the same size, they're almost certainly producing the same machine code. Confirm with an objdump diff:
+
+```bash
+$ diff <(objdump -d --demangle nbody-3) \
+       <(objdump -d --demangle nbody-4)
+2c2
+< nbody-3: file format elf64-littleaarch64
+---
+> nbody-4: file format elf64-littleaarch64
+```
+
+Only the filename changed. The `Interactions` abstraction is a true **zero-cost abstraction**: it yields the same execution speed while centralizing `unsafe` blocks. Timing confirms:
 
 - **`nbody-3` (Pointer Casting):** `8.706s`
 - **`nbody-4` (Union Type-Punning):** `8.702s`
 
-This confirms that the `Interactions` abstraction is a zero-cost abstraction: it yields the exact same execution speed while centralizing `unsafe` blocks.
-
 > [!IMPORTANT]
-> This change would work equally well in C. Unions are a more specific and explicit way of treating memory as two different types, and are much harder to mess up than arbitrary pointer arithmetic. Rust further nudges us toward the union approach by making it easier to wrap in a safe API.
+> **This change would work equally well in C.** Unions are a more specific and explicit way of treating memory as two different types, and are much harder to mess up than arbitrary pointer arithmetic. Rust further nudges us toward the union approach by making it easier to write and wrap in a safe API. If I were writing this C code from scratch, I'd use a union too.
+
+> [!NOTE]
+> **A caveat on `pub` visibility:** Because the `Interactions` union is defined in the *same file* as `advance`, the `pub` on our accessors doesn't actually provide any protection — code in the same file can still access the union members directly. In truly idiomatic Rust, we'd move the union into a **separate module**, which would force all outside code to use only the `pub` accessors and not directly touch the private union fields. For the purposes of this tutorial, we're keeping everything in one file.
 
 ## Next Steps
 

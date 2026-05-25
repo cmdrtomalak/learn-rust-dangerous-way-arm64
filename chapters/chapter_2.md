@@ -65,6 +65,9 @@ Instead of raw pointers, we'll use Rust's **references**. To the computer, a ref
 
 These rules are checked at compile time and have **zero runtime cost**. In fact, they can enable compiler optimizations that aren't possible in C.
 
+> [!NOTE]
+> C++ also contains something called a "reference." While Rust uses the same `&` syntax, **Rust references are not the same thing as C++ references**. C++ references are essentially aliases with restricted reassignment. Rust references additionally carry lifetime, aliasing, and mutability rules that are enforced by the borrow checker at compile time. Don't let the shared syntax fool you.
+
 Here's the new version:
 
 ```rust
@@ -112,6 +115,9 @@ Here we fulfill all the requirements of a reference without runtime cost:
 - Statics get initialized, so we're not creating a reference to uninitialized memory.
 - The type of the array matches.
 
+> [!WARNING]
+> There is one requirement of `&mut` references that I haven't fully addressed yet: they must **not alias one another** — a more aggressive version of C's `restrict`. We satisfy that requirement here, but in a way that is fragile: we're taking a `&mut` of a `static`, and the compiler is relying on there being no other `&mut` to that same static at the same time. I'll explain why this is fragile, and how to fix it completely, in Chapter 5.
+
 We can apply this same technique to `output_Energy` as well — switching its parameter from a raw pointer to an array reference.
 
 ## Evaluation
@@ -121,6 +127,19 @@ Full source code: [`src/nbody-2.rs`](../src/nbody-2.rs)
 ### Inspecting the Machine Code
 
 Changing `output_Energy` to use references produces nearly identical machine code. Because the compiler now knows that the `bodies` array contains exactly `BODIES_COUNT` elements, it becomes somewhat more aggressive about unrolling and pipelining the computation loop.
+
+You can verify that two binaries are identical using a quick diff of their disassembly:
+
+```bash
+$ diff <(objdump -d --demangle nbody-1) \
+       <(objdump -d --demangle nbody-2)
+2c2
+< nbody-1:     file format elf64-littleaarch64
+---
+> nbody-2:     file format elf64-littleaarch64
+```
+
+When only the filename line differs, the binaries are **functionally identical** — the compiler produced the exact same machine code. This is a quick and reliable way to verify that a refactoring hasn't changed performance characteristics.
 
 > [!TIP]
 > On ARM64, you can disassemble the binary with `objdump -d --demangle nbody-2` just like on x86. ARM64 instructions are always 4 bytes, making the disassembly listing somewhat easier to navigate than variable-length x86 instructions.

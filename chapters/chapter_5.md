@@ -122,9 +122,15 @@ If you tried to compile for a hypothetical target without NEON (which doesn't ex
 ```bash
 $ rustc -C target-feature=-neon nbody-5.rs
 error[E0425]: cannot find function `advance` in this scope
+  --> nbody-5.rs:294:13
+   |
+294|             advance(
+   |             ^^^^^^^ not found in this scope
 ```
 
-The function vanishes from compilation, and any caller gets a clear error.
+The function vanishes from compilation entirely, and any caller gets an error. This is a bit blunt — the error says "not found" rather than "not supported on this CPU" — but it *does* catch the mistake at compile time. See the [`core::arch`](https://doc.rust-lang.org/core/arch/index.html) module docs for more sophisticated approaches, including runtime feature detection and per-function SIMD enablement.
+
+On ARM64, because NEON is universally available, this `#[cfg]` guard has essentially zero cost: it always evaluates to true, and no fallback path is ever needed.
 
 ### Turning `unsafe` Inside-Out
 
@@ -190,6 +196,9 @@ fn main() {
 
 `main` is now entirely safe. No `unsafe` keyword anywhere in the function.
 
+> [!NOTE]
+> **`main` is not special in Rust.** You might think: "But we're in `main`! `main` doesn't need to be reentrant!" Rust does not agree. `main` is just a function, and it must follow the same rules as any other function. In fact, you could technically call `main` from another function — which would be re-entering it, since everything ultimately runs from `main`. This is also true in C, but easy to forget. The Rust type system enforces this consistently.
+
 ## Evaluation
 
 Full source code: [`src/nbody-5.rs`](../src/nbody-5.rs)
@@ -201,14 +210,34 @@ Let's summarize what we've accomplished:
 3. The remaining `unsafe` bits inside `advance` are granular and easy to inspect.
 4. `main` is now safe and reentrant.
 
-### Performance Comparison (50,000,000 Iterations)
+### Binary Size Analysis
 
-Measuring the performance of the refactored code yields a surprising result:
+We compiled intermediate versions at each sub-step (5a = statics moved to main, 5b = unsafe blocks narrowed, 5 = solar_Bodies made local):
+
+```bash
+$ size nbody-4 nbody-5a nbody-5b nbody-5
+   text    data     bss     dec     hex filename
+ 265608   10332    7432  283372  452ec nbody-4
+ 265808   10332    7112  283252  45274 nbody-5a
+ 265808   10332    7112  283252  45274 nbody-5b
+ 265888   10044    7112  283044  451a4 nbody-5
+```
+
+Removing the `static mut` arrays inside `advance` reduced the **`bss`** (BSS segment) size. BSS measures permanently dedicated *static* sections of RAM. This isn't a real reduction in peak RAM usage — the arrays simply move from BSS to the **stack**, which isn't accounted for in `size`. The program uses the same amount of RAM overall, but now uses transient stack memory instead of permanent global memory.
+
+The `text` section grew by 80 bytes when we started initializing `solar_Bodies` from a `const` (step 5 vs 5b) — small additional code for the copy. Overall, the binary is 328 bytes *smaller* than nbody-4.
+
+### Performance Comparison (250,000,000 Iterations)
+
+Measuring at each sub-step reveals where the performance comes from:
 
 - **`nbody-4` (Static Mutable Arrays):** `8.702s`
-- **`nbody-5` (Local Stack-Allocated Arrays):** `7.510s`
+- **`nbody-5a` (Statics Moved to `main`):** `7.51s` → **14% faster** (ARM64 stack-addressing advantage!)
+- **`nbody-5b` (Narrowed `unsafe` Blocks):** `7.51s` → negligible change (as expected — no algorithmic change)
+- **`nbody-5` (Final: `solar_Bodies` Made Local):** `7.510s`
 
-Moving the working arrays from global mutable statics (`static mut`) to stack-allocated local variables in `main` resulted in a **14% performance speedup**!
+> [!NOTE]
+> The original x86 tutorial noted a **0.8% performance *penalty*** when moving statics to locals. On ARM64, we saw the opposite: a **14% speedup**. This is the stack-vs-global addressing difference described in the architectural note above. Moving `position_Deltas` and `magnitudes` from global memory to stack variables is where this gain comes from. The further change to make `solar_Bodies` local (step 5) had negligible additional impact on performance.
 
 #### Why are Stack Locals Faster on ARM64?
 

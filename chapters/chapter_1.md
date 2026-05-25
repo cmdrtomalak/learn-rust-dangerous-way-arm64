@@ -273,11 +273,24 @@ unsafe fn output_Energy(bodies: *mut body) {
 
 **Note 2: `transmute`.** `std::mem::transmute` reinterprets the bits of one type as another without any conversion. Here we're shedding the `MaybeUninit` wrapper after we've convinced ourselves the array is fully initialized. As long as the initialization is correct, this `transmute` is safe.
 
+> [!NOTE]
+> The `::<f64>` syntax in `MaybeUninit::<f64>::uninit()` is called a **"turbofish"** — it's Rust's syntax for specifying generic type parameters when the compiler can't infer them. This is the only place we need it in this tutorial. The pattern of declaring a new `position_Delta` variable on the left with the same name (shadowing the old one) to change its type is a common Rust idiom — it's not a second variable, it consumes and replaces the original.
+
 **Note 3:** Where C has `sqrt` and `sqrtf`, Rust has `f64::sqrt` and `f32::sqrt`. Explicit, typed, no surprises.
 
 ### Third: `advance`
 
 `advance` is the actual simulation — it steps the solar system forward by a tiny amount. This is where the SIMD code lives, and it's where ARM64 NEON diverges most from the x86 SSE2 original.
+
+> [!NOTE]
+> **ARM64 NEON naming conventions:** Before diving in, here's a quick primer on NEON intrinsic naming for readers coming from x86. ARM64 NEON operations follow a `v<op>q_<type>` pattern:
+> - The `v` prefix marks a NEON (vector) operation.
+> - The `q` suffix means "quadword" — 128-bit wide (two doubles, or four floats, etc.).
+> - The `_f64` suffix means the elements are `f64` (double-precision).
+> - So `vaddq_f64(a, b)` adds two `float64x2_t` vectors element-wise.
+> - `vdupq_n_f64(x)` **dup**licates scalar `x` into both lanes — the equivalent of `_mm_set1_pd(x)`.
+> - `vrsqrteq_f64(x)` computes an approximate **r**eciprocal **sq**ua**r**e root **e**stimate.
+> - `vrsqrtsq_f64(a, b)` computes one Newton-Raphson **r**efinement **s**tep for reciprocal square root.
 
 Let's start with the data declarations at the top:
 
@@ -288,12 +301,22 @@ static void advance(body bodies[]) {
     #define ROUNDED_INTERACTIONS_COUNT \
         (INTERACTIONS_COUNT + INTERACTIONS_COUNT%2)
 
-    //  ,--------------------------------- Note 1: static local
-    //  v       v------------------------- Note 2: alignment
+    //  ,--------------------------------- C Note 1: static local
+    //  v       v------------------------- C Note 2: alignment
     static alignas(__m128d) double
         position_Deltas[3][ROUNDED_INTERACTIONS_COUNT],
         magnitudes[ROUNDED_INTERACTIONS_COUNT];
 ```
+
+**C Note 1 — `static` local variables:** A variable inside a function with a `static` qualifier has local *scope* but global *storage* — a single copy is placed in global memory, not the stack. This has important implications:
+1. A `static` variable without an initializer is zero-initialized (unlike a regular local, which is uninitialized).
+2. It is zeroed only **once**, so this function doesn't pay to re-initialize it on every call — the same performance win as using uninitialized memory.
+3. Because it's initialized once, it's only reliably zero the *first* time the function is called. Subsequent calls will find leftover data from previous invocations.
+4. As a side effect, the function is **not reentrant** and **not thread-safe** — multiple concurrent invocations would corrupt each other's data.
+
+**C Note 2 — `alignas` specifier:** The `alignas(__m128d)` specifier, new in C11, overrides the natural alignment of the variable. Note carefully: it applies to the **array being declared**, not to a single double. So we have a normal array of doubles, but aligned to a 16-byte boundary — the alignment required by `__m128d` (and ARM64's `float64x2_t`). The reason: we'll later reinterpret these arrays as SIMD vectors, and unaligned SIMD loads are either undefined behavior or a performance hazard.
+
+As the original author noted, using a `union` is actually simpler and less error-prone than `alignas` for this purpose — which is exactly what we do in Chapter 4.
 
 Rust (ARM64):
 ```rust
@@ -303,21 +326,21 @@ unsafe fn advance(bodies: *mut body) {
     const ROUNDED_INTERACTIONS_COUNT: usize =
         INTERACTIONS_COUNT + INTERACTIONS_COUNT % 2;
 
-    // Note 1: Alignment wrapper for NEON vectors
+    // Rust Note 1: Alignment wrapper for NEON vectors
     #[repr(align(16))]
     #[derive(Copy, Clone)]
     struct Align16([f64; ROUNDED_INTERACTIONS_COUNT]);
 
-    // Note 2: Static mutable arrays (same trick as C)
+    // Rust Note 2: Static mutable arrays (same trick as C)
     static mut position_Deltas: [Align16; 3] =
         [Align16([0.; ROUNDED_INTERACTIONS_COUNT]); 3];
     static mut magnitudes: Align16 =
         Align16([0.; ROUNDED_INTERACTIONS_COUNT]);
 ```
 
-**Note 1:** Rust's alignment attribute can only be applied to types, not values. So we create an `Align16` wrapper struct. On ARM64, NEON vectors (`float64x2_t`) also require 16-byte alignment, just like SSE's `__m128d`. The alignment requirement is the same on both architectures.
+**Rust Note 1:** Rust's alignment attribute can only be applied to *types*, not values. So we create an `Align16` wrapper struct — a **tuple struct** with a single unnamed field: `Align16([f64; N])`. The `#[repr(align(16))]` attribute aligns the whole struct to 16 bytes. The `#[derive(Copy, Clone)]` is boilerplate that lets us use this type in array initializers. When we later write `position_Deltas[m].0[k]`, the `.0` accesses that first (and only) unnamed field.
 
-**Note 2:** These are `static mut` variables — they live in global memory rather than on the stack. The `mut` makes `advance` non-reentrant and non-thread-safe, just like the C original. We'll fix this in Chapter 5.
+**Rust Note 2:** `static mut` has all the same implications as C `static`: single copy, zero-initialized once, non-reentrant, non-thread-safe. Rust really doesn't like this — it requires `unsafe` to access `static mut` precisely because it can cause data races. We accept this for now because we know this program is single-threaded. We'll fix it in Chapter 5.
 
 The position delta computation loop is identical to x86 — no SIMD is involved here:
 
@@ -336,6 +359,14 @@ The position delta computation loop is identical to x86 — no SIMD is involved 
         }
     }
 ```
+
+A few notes on the Rust translation of this loop:
+
+- **The `k` variable:** The original C loop uses `for(i=0, k=0; ...)` — declaring two loop variables in a single `for` statement. Rust's `for` loop only supports iterating over a range or iterator, not a general three-clause form. So we decompose this into a separate `let mut k = 0` with explicit incrementing. The outer curly braces `{ ... }` limit `k`'s scope to just this block.
+
+- **The `.0` syntax:** `position_Deltas[m].0[k]` accesses the first (unnamed) field of the `Align16` tuple struct. If you haven't seen tuple struct field access before: `struct Align16([f64; N])` has one field, numbered `.0` (not `.field_name`). This is standard Rust syntax for tuple structs.
+
+- **Rust requires `{}`:** Every loop body requires curly braces in Rust, unlike C where single-statement bodies can omit them.
 
 Now comes the NEON-specific SIMD code — the heart of the performance optimization. This is where ARM64 diverges from x86:
 
